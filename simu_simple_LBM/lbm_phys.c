@@ -128,6 +128,9 @@ void compute_outflow_zou_he_soa(Mesh *mesh, int x, int y)
 void special_cells(Mesh * mesh, lbm_mesh_type_t * mesh_type, const lbm_comm_t * mesh_comm)
 {
 	int i,j;
+	#ifdef _OPENMP
+	#pragma omp parallel for private(j) schedule(guided)
+	#endif
 	for( i = 1 ; i < mesh->width - 1 ; i++ )
 	{
 		for( j = 1 ; j < mesh->height - 1 ; j++)
@@ -291,7 +294,10 @@ void fused_collision_propagation(Mesh * __restrict__ mesh_out,
 	const int jend = H - 1;
 	int i0, i, j;
 
-	//tiled i-loop
+	//tiled i-loop, parallelized across tiles
+	#ifdef _OPENMP
+	#pragma omp parallel for schedule(static) private(i, j)
+	#endif
 	for (i0 = 1; i0 < W - 1; i0 += TILE_W)
 	{
 		const int iend = (i0 + TILE_W < W - 1) ? i0 + TILE_W : W - 1;

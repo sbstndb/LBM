@@ -5,8 +5,8 @@ RM=rm -f
 MAKEDEPEND=makedepend
 
 #flags
-CFLAGS=-Wall -O3 -march=native -DNDEBUG -funroll-loops -ffast-math
-LDFLAGS=-lm
+CFLAGS=-Wall -O3 -march=native -DNDEBUG -funroll-loops -ffast-math -fopenmp
+LDFLAGS=-lm -fopenmp
 
 #Files
 LBM_SOURCES=main.c lbm_phys.c lbm_init.c lbm_struct.c lbm_comm.c lbm_config.c
