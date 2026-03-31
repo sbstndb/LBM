@@ -1,58 +1,47 @@
 /********************  HEADERS  *********************/
 #include <stdlib.h>
+#include <stdio.h>
 #include "lbm_struct.h"
 
 /*******************  FUNCTION  *********************/
-/**
- * Fonction d'initialisation du maillage local.
- * @param mesh Maillage à initialiser.
- * @param width Taille du maillage, mailles fantomes comprises.
- * @param height Taille du maillage, mailles fantomes comprises.
-**/
-void Mesh_init( Mesh * mesh, int width,  int height )
+void Mesh_init( Mesh * mesh, int width, int height )
 {
-	//setup params
+	int k;
+	size_t plane_elems = (size_t)width * height;
+
 	mesh->width = width;
 	mesh->height = height;
 
-	//alloc cells memory with 64-byte cache-line alignment
-	if( posix_memalign( (void**)&mesh->cells, 64, width * height * DIRECTIONS * sizeof( double ) ) != 0 )
+	//single contiguous allocation for all 9 planes (MPI-friendly)
+	if( posix_memalign( (void**)&mesh->block, 64, plane_elems * DIRECTIONS * sizeof(double) ) != 0 )
 	{
 		perror( "posix_memalign" );
 		abort();
 	}
+
+	//carve planes from the block
+	for (k = 0; k < DIRECTIONS; k++)
+		mesh->planes[k] = mesh->block + k * plane_elems;
 }
 
 /*******************  FUNCTION  *********************/
-/** Libère la mémoire d'un maillage. **/
 void Mesh_release( Mesh *mesh )
 {
-	//reset values
 	mesh->width = 0;
 	mesh->height = 0;
-
-	//free memory
-	free( mesh->cells );
-	mesh->cells = NULL;
+	free( mesh->block );
+	mesh->block = NULL;
+	int k;
+	for (k = 0; k < DIRECTIONS; k++)
+		mesh->planes[k] = NULL;
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Fonction d'initialisation du maillage local.
- * @param mesh Maillage à initialiser.
- * @param width Taille du maillage, mailles fantomes comprises.
- * @param height Taille du maillage, mailles fantomes comprises.
-**/
-void lbm_mesh_type_t_init( lbm_mesh_type_t * meshtype, int width,  int height )
+void lbm_mesh_type_t_init( lbm_mesh_type_t * meshtype, int width, int height )
 {
-	//setup params
 	meshtype->width = width;
 	meshtype->height = height;
-
-	//alloc cells memory
 	meshtype->types = malloc( (width + 2) * height * sizeof( lbm_cell_type_t ) );
-
-	//errors
 	if( meshtype->types == NULL )
 	{
 		perror( "malloc" );
@@ -61,14 +50,10 @@ void lbm_mesh_type_t_init( lbm_mesh_type_t * meshtype, int width,  int height )
 }
 
 /*******************  FUNCTION  *********************/
-/** Libère la mémoire d'un maillage. **/
 void lbm_mesh_type_t_release( lbm_mesh_type_t * mesh )
 {
-	//reset values
 	mesh->width = 0;
 	mesh->height = 0;
-
-	//free memory
 	free( mesh->types );
 	mesh->types = NULL;
 }

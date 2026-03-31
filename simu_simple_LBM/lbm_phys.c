@@ -1,15 +1,13 @@
 /********************  HEADERS  *********************/
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include "lbm_config.h"
 #include "lbm_struct.h"
 #include "lbm_phys.h"
 #include "lbm_comm.h"
 
 /********************** CONSTS **********************/
-/**
- * Definitions des 9 vecteurs de base utilisé pour discrétiser les directions sur chaque mailles.
-**/
 #if DIRECTIONS == 9 && DIMENSIONS == 2
 const Vector direction_matrix[DIRECTIONS] = {
 	{+0.0,+0.0},
@@ -20,191 +18,60 @@ const Vector direction_matrix[DIRECTIONS] = {
 #error Need to defined adapted direction matrix.
 #endif
 
-/********************** CONSTS **********************/
-/**
- * Poids utilisé pour compenser les différentes de longueur des 9 vecteurs directions.
-**/
 #if DIRECTIONS == 9
 const double equil_weight[DIRECTIONS] = {
 	4.0/9.0 ,
 	1.0/9.0 , 1.0/9.0 , 1.0/9.0 , 1.0/9.0,
 	1.0/36.0, 1.0/36.0, 1.0/36.0, 1.0/36.0
 };
-//opposite directions, for bounce back implementation
 const int opposite_of[DIRECTIONS] = { 0, 3, 4, 1, 2, 7, 8, 5, 6 };
 #else
 #error Need to defined adapted equibirium distribution function
 #endif
 
 /*******************  FUNCTION  *********************/
-/**
- * Renvoie le résultat du produit des deux vecteurs passés en paramêtre.
-**/
 double get_vect_norme_2(const Vector vect1,const Vector vect2)
 {
-	//vars
 	int k;
 	double res = 0.0;
-
-	//loop on dimensions
 	for ( k = 0 ; k < DIMENSIONS ; k++)
 		res += vect1[k] * vect2[k];
-
 	return res;
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Calcule la densité macroscopiques de la cellule en sommant ses DIRECTIONS
- * densités microscopiques.
-**/
-double get_cell_density(const lbm_mesh_cell_t cell)
+double get_cell_density_soa(const Mesh *mesh, int x, int y)
 {
-	//vars
-	int k;
-	double res = 0.0;
-
-	//errors
-	assert( cell != NULL );
-
-	//loop on directions
-	for( k = 0 ; k < DIRECTIONS ; k++)
-		res += cell[k];
-
-	//return res
-	return res;
+	const int idx = x * mesh->height + y;
+	return mesh->planes[0][idx] + mesh->planes[1][idx] + mesh->planes[2][idx]
+	     + mesh->planes[3][idx] + mesh->planes[4][idx] + mesh->planes[5][idx]
+	     + mesh->planes[6][idx] + mesh->planes[7][idx] + mesh->planes[8][idx];
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Calcule la vitesse macroscopiques de la cellule en sommant ses DIRECTIONS
- * densités microscopiques.
- * @param cell_density Densité macroscopique de la cellules.
-**/
-void get_cell_velocity(Vector v,const lbm_mesh_cell_t cell,double cell_density)
+void get_cell_velocity_soa(Vector v, const Mesh *mesh, int x, int y, double density)
 {
-	//vars
-	int k,d;
-
-	//errors
-	assert(v != NULL);
-	assert(cell != NULL);
-
-	//loop on all dimensions
-	for ( d = 0 ; d < DIMENSIONS ; d++)
-	{
-		//reset value
-		v[d] = 0.0;
-
-		//sum all directions
-		for ( k = 0 ; k < DIRECTIONS ; k++)
-			v[d] += cell[k] * direction_matrix[k][d];
-
-		//normalize
-		v[d] = v[d] / cell_density;
-	}
+	const int idx = x * mesh->height + y;
+	double inv = 1.0 / density;
+	double f1=mesh->planes[1][idx], f2=mesh->planes[2][idx];
+	double f3=mesh->planes[3][idx], f4=mesh->planes[4][idx], f5=mesh->planes[5][idx];
+	double f6=mesh->planes[6][idx], f7=mesh->planes[7][idx], f8=mesh->planes[8][idx];
+	v[0] = (f1 - f3 + f5 - f6 - f7 + f8) * inv;
+	v[1] = (f2 - f4 + f5 + f6 - f7 - f8) * inv;
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Calcule le profile de densité microscopique à l'équilibre pour une direction donnée.
- * C'est ici qu'intervient un dérivé de navier-stokes.
- * @param velocity Vitesse macroscopique du fluide sur la maille.
- * @param density Densité macroscopique du fluide sur la maille.
- * @param direction Direction pour laquelle calculer l'état d'équilibre.
-**/
 double compute_equilibrium_profile(Vector velocity,double density,int direction)
 {
-	//vars
-	double v2;
-	double p;
-	double p2;
-	double feq;
-
-	//velocity norme 2 (v * v)
-	v2 = get_vect_norme_2(velocity,velocity);
-
-	//calc e_i * v_i / c
-	p = get_vect_norme_2(direction_matrix[direction],velocity);
-	p2 = p * p;
-
-	//terms without density and direction weight
-	feq = 1.0
-		+ (3.0 * p)
-		+ ((9.0 / 2.0) * p2)
-		- ((3.0 / 2.0) * v2);
-
-	//mult all by density and direction weight
+	double v2 = get_vect_norme_2(velocity,velocity);
+	double p = get_vect_norme_2(direction_matrix[direction],velocity);
+	double p2 = p * p;
+	double feq = 1.0 + (3.0 * p) + ((9.0/2.0) * p2) - ((3.0/2.0) * v2);
 	feq *= equil_weight[direction] * density;
-
 	return feq;
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Calcule le vecteur de collision entre les fluides de chacune des directions.
- *
- * Optimized: hoists v2 out of loop, uses reciprocal for density division.
- * __restrict__ eliminates the alias check + scalar fallback path that GCC
- * generates without it (cmpq $16 / jbe), halving code size from 185 to 73
- * instructions.  This improves i-cache utilization and gives a measurable
- * speedup (up to 33% for L1-resident working sets, ~1-2% at larger sizes).
- * Safe because collision() always passes cells from distinct mesh_out/mesh_in.
-**/
-void compute_cell_collision(lbm_mesh_cell_t __restrict__ cell_out,
-                            const lbm_mesh_cell_t __restrict__ cell_in)
-{
-	//vars
-	int k;
-	double density, inv_density, v0, v1, v2;
-	double p, p2, feq;
-	const double RELAX = RELAX_PARAMETER;
-
-	//compute density (sum of 9 directions)
-	density = cell_in[0] + cell_in[1] + cell_in[2] + cell_in[3] + cell_in[4]
-	        + cell_in[5] + cell_in[6] + cell_in[7] + cell_in[8];
-
-	//compute velocity using reciprocal
-	inv_density = 1.0 / density;
-	v0 = (cell_in[1] - cell_in[3] + cell_in[5] - cell_in[6] - cell_in[7] + cell_in[8]) * inv_density;
-	v1 = (cell_in[2] - cell_in[4] + cell_in[5] + cell_in[6] - cell_in[7] - cell_in[8]) * inv_density;
-	v2 = v0 * v0 + v1 * v1;
-
-	//loop on microscopic directions
-	for( k = 0 ; k < DIRECTIONS ; k++)
-	{
-		p = direction_matrix[k][0] * v0 + direction_matrix[k][1] * v1;
-		p2 = p * p;
-		feq = (1.0 + (3.0 * p) + ((9.0 / 2.0) * p2) - ((3.0 / 2.0) * v2))
-		      * equil_weight[k] * density;
-		cell_out[k] = cell_in[k] - RELAX * (cell_in[k] - feq);
-	}
-}
-
-/*******************  FUNCTION  *********************/
-/**
- * Applique une reflexion sur les différentes directions pour simuler la présence d'un solide.
-**/
-void compute_bounce_back(lbm_mesh_cell_t cell)
-{
-	//swap opposite directions in-place (direction 0 is self-opposite)
-	double tmp;
-	//swap 1 <-> 3
-	tmp = cell[1]; cell[1] = cell[3]; cell[3] = tmp;
-	//swap 2 <-> 4
-	tmp = cell[2]; cell[2] = cell[4]; cell[4] = tmp;
-	//swap 5 <-> 7
-	tmp = cell[5]; cell[5] = cell[7]; cell[7] = tmp;
-	//swap 6 <-> 8
-	tmp = cell[6]; cell[6] = cell[8]; cell[8] = tmp;
-}
-
-/*******************  FUNCTION  *********************/
-/**
- * Fournit la vitesse de poiseuille pour une position donnée en considérant un tube de taille donnée.
- * @param i Position pour laquelle on cherche la vitesse.
- * @param size diamètre du tube.
-**/
 double helper_compute_poiseuille(int i,int size)
 {
 	double y = (double)(i - 1);
@@ -213,87 +80,54 @@ double helper_compute_poiseuille(int i,int size)
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Applique la méthode de Zou/He pour simler un fluidre entrant dans le domain de gauche vers la droite sur une
- * interface verticale. Le profile de vitesse du fluide entrant suit une distribution de poiseuille.
- * @param mesh Maillage considéré (surtout pour avoir la hauteur.)
- * @param cell Maille à mettre à jour.
- * @param id_y Position en y de la cellule pour savoir comment calculer la vitesse de poiseuille.
-**/
-void compute_inflow_zou_he_poiseuille_distr( const Mesh *mesh, lbm_mesh_cell_t cell,int id_y)
+void compute_bounce_back_soa(Mesh *mesh, int x, int y)
 {
-	//vars
-	double v;
-	double density;
-
-	//errors
-	#if DIRECTIONS != 9
-	#error Implemented only for 9 directions
-	#endif
-
-	//set macroscopic fluide info
-	//poiseuille distr on X and null on Y
-	//we just want the norm, so v = v_x
-	v = helper_compute_poiseuille(id_y,mesh->height);
-
-	//compute rho from u and inner flow on surface
-	density = (cell[0] + cell[2] + cell[4] + 2 * ( cell[3] + cell[6] + cell[7] )) / (1.0 - v) ;
-
-	//now compute unknown microscopic values
-	cell[1] = cell[3];// + (2.0/3.0) * density * v_y <--- no velocity on Y so v_y = 0
-	cell[5] = cell[7] - (1.0/2.0) * (cell[2] - cell[4])
-	                         + (1.0/6.0) * (density * v);
-	                       //+ (1.0/2.0) * density * v_y    <--- no velocity on Y so v_y = 0
-	cell[8] = cell[6] + (1.0/2.0) * (cell[2] - cell[4])
-	                         + (1.0/6.0) * (density * v);
-	                       //- (1.0/2.0) * density * v_y    <--- no velocity on Y so v_y = 0
-
-	//no need to copy already known one as the value will be "loss" in the wall at propagatation time
+	const int idx = x * mesh->height + y;
+	double tmp;
+	//swap 1 <-> 3
+	tmp = mesh->planes[1][idx]; mesh->planes[1][idx] = mesh->planes[3][idx]; mesh->planes[3][idx] = tmp;
+	//swap 2 <-> 4
+	tmp = mesh->planes[2][idx]; mesh->planes[2][idx] = mesh->planes[4][idx]; mesh->planes[4][idx] = tmp;
+	//swap 5 <-> 7
+	tmp = mesh->planes[5][idx]; mesh->planes[5][idx] = mesh->planes[7][idx]; mesh->planes[7][idx] = tmp;
+	//swap 6 <-> 8
+	tmp = mesh->planes[6][idx]; mesh->planes[6][idx] = mesh->planes[8][idx]; mesh->planes[8][idx] = tmp;
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Applique la méthode de Zou/He pour simuler un fluide sortant du domaine de gauche vers la droite sur une
- * interface verticale. La condition appliquée pour construire l'équation est le maintient d'un gradiant de densité
- * nulle à l'interface.
- * @param mesh Maillage considéré (surtout pour avoir la hauteur.)
- * @param cell Maille à mettre à jour
- * @param id_y Position en y de la cellule pour savoir comment calculer la vitesse de poiseuille.
-**/
-void compute_outflow_zou_he_const_density(lbm_mesh_cell_t cell)
+void compute_inflow_zou_he_soa(Mesh *mesh, int x, int y, int id_y)
 {
-	//vars
+	const int idx = x * mesh->height + y;
+	double f0=mesh->planes[0][idx], f2=mesh->planes[2][idx], f3=mesh->planes[3][idx];
+	double f4=mesh->planes[4][idx], f6=mesh->planes[6][idx], f7=mesh->planes[7][idx];
+
+	double v = helper_compute_poiseuille(id_y, mesh->height);
+	double density = (f0 + f2 + f4 + 2*(f3 + f6 + f7)) / (1.0 - v);
+
+	mesh->planes[1][idx] = f3;
+	mesh->planes[5][idx] = f7 - 0.5*(f2 - f4) + (1.0/6.0)*(density * v);
+	mesh->planes[8][idx] = f6 + 0.5*(f2 - f4) + (1.0/6.0)*(density * v);
+}
+
+/*******************  FUNCTION  *********************/
+void compute_outflow_zou_he_soa(Mesh *mesh, int x, int y)
+{
+	const int idx = x * mesh->height + y;
+	double f0=mesh->planes[0][idx], f1=mesh->planes[1][idx], f2=mesh->planes[2][idx];
+	double f4=mesh->planes[4][idx], f5=mesh->planes[5][idx], f8=mesh->planes[8][idx];
+
 	const double density = 1.0;
-	double v;
+	double v = -1.0 + (1.0/density) * (f0 + f2 + f4 + 2*(f1 + f5 + f8));
 
-	//errors
-	#if DIRECTIONS != 9
-	#error Implemented only for 9 directions
-	#endif
-
-	//compute macroscopic v depeding on inner flow going onto the wall
-	v = -1.0 + (1.0 / density) * (cell[0] + cell[2] + cell[4] + 2 * (cell[1] + cell[5] + cell[8]));
-
-	//now can compute unknown microscopic values
-	cell[3] = cell[1] - (2.0/3.0) * density * v;
-	cell[7] = cell[5] + (1.0/2.0) * (cell[2] - cell[4])
-	                       //- (1.0/2.0) * (density * v_y)    <--- no velocity on Y so v_y = 0
-	                         - (1.0/6.0) * (density * v);
-	cell[6] = cell[8] + (1.0/2.0) * (cell[4] - cell[2])
-	                       //+ (1.0/2.0) * (density * v_y)    <--- no velocity on Y so v_y = 0
-	                         - (1.0/6.0) * (density * v);
+	mesh->planes[3][idx] = f1 - (2.0/3.0)*density*v;
+	mesh->planes[7][idx] = f5 + 0.5*(f2 - f4) - (1.0/6.0)*(density*v);
+	mesh->planes[6][idx] = f8 + 0.5*(f4 - f2) - (1.0/6.0)*(density*v);
 }
 
 /*******************  FUNCTION  *********************/
-/**
- * Applique les actions spéciales liées aux conditions de bords ou aux réflexions sur l'obstacle.
-**/
 void special_cells(Mesh * mesh, lbm_mesh_type_t * mesh_type, const lbm_comm_t * mesh_comm)
 {
-	//vars
 	int i,j;
-
-	//loop on all inner cells
 	for( i = 1 ; i < mesh->width - 1 ; i++ )
 	{
 		for( j = 1 ; j < mesh->height - 1 ; j++)
@@ -303,13 +137,13 @@ void special_cells(Mesh * mesh, lbm_mesh_type_t * mesh_type, const lbm_comm_t * 
 				case CELL_FUILD:
 					break;
 				case CELL_BOUNCE_BACK:
-					compute_bounce_back(Mesh_get_cell(mesh, i, j));
+					compute_bounce_back_soa(mesh, i, j);
 					break;
 				case CELL_LEFT_IN:
-					compute_inflow_zou_he_poiseuille_distr(mesh, Mesh_get_cell(mesh, i, j) ,j + mesh_comm->y);
+					compute_inflow_zou_he_soa(mesh, i, j, j + mesh_comm->y);
 					break;
 				case CELL_RIGHT_OUT:
-					compute_outflow_zou_he_const_density(Mesh_get_cell(mesh, i, j));
+					compute_outflow_zou_he_soa(mesh, i, j);
 					break;
 			}
 		}
@@ -318,192 +152,205 @@ void special_cells(Mesh * mesh, lbm_mesh_type_t * mesh_type, const lbm_comm_t * 
 
 /*******************  FUNCTION  *********************/
 /**
- * Calcule les collisions sur chacune des cellules.
- * @param mesh Maillage sur lequel appliquer le calcul.
+ * Collision kernel - SoA layout.
+ * j-loop is stride-1 in each plane -> vectorizable.
 **/
-void collision(Mesh * mesh_out,const Mesh * mesh_in)
+void collision(Mesh * __restrict__ mesh_out, const Mesh * __restrict__ mesh_in)
 {
-	//vars
-	int i,j;
+	const int W = mesh_in->width;
+	const int H = mesh_in->height;
+	const double RELAX = RELAX_PARAMETER;
+	int i, j;
 
-	//loop on all inner cells (i outer for cache-friendly access along columns)
-	for( i = 1 ; i < mesh_in->width - 1 ; i++ )
-		for( j = 1 ; j < mesh_in->height - 1 ; j++)
-			compute_cell_collision(Mesh_get_cell(mesh_out, i, j),Mesh_get_cell(mesh_in, i, j));
+	for (i = 1; i < W - 1; i++)
+	{
+		const int base = i * H;
+		const double * __restrict__ p0=mesh_in->planes[0]+base;
+		const double * __restrict__ p1=mesh_in->planes[1]+base;
+		const double * __restrict__ p2=mesh_in->planes[2]+base;
+		const double * __restrict__ p3=mesh_in->planes[3]+base;
+		const double * __restrict__ p4=mesh_in->planes[4]+base;
+		const double * __restrict__ p5=mesh_in->planes[5]+base;
+		const double * __restrict__ p6=mesh_in->planes[6]+base;
+		const double * __restrict__ p7=mesh_in->planes[7]+base;
+		const double * __restrict__ p8=mesh_in->planes[8]+base;
+		double * __restrict__ o0=mesh_out->planes[0]+base;
+		double * __restrict__ o1=mesh_out->planes[1]+base;
+		double * __restrict__ o2=mesh_out->planes[2]+base;
+		double * __restrict__ o3=mesh_out->planes[3]+base;
+		double * __restrict__ o4=mesh_out->planes[4]+base;
+		double * __restrict__ o5=mesh_out->planes[5]+base;
+		double * __restrict__ o6=mesh_out->planes[6]+base;
+		double * __restrict__ o7=mesh_out->planes[7]+base;
+		double * __restrict__ o8=mesh_out->planes[8]+base;
+
+		for (j = 1; j < H - 1; j++)
+		{
+			double f0=p0[j],f1=p1[j],f2=p2[j],f3=p3[j],f4=p4[j];
+			double f5=p5[j],f6=p6[j],f7=p7[j],f8=p8[j];
+
+			double density = f0+f1+f2+f3+f4+f5+f6+f7+f8;
+			double inv_rho = 1.0 / density;
+			double vx = (f1-f3+f5-f6-f7+f8) * inv_rho;
+			double vy = (f2-f4+f5+f6-f7-f8) * inv_rho;
+			double v2 = vx*vx + vy*vy;
+			double p, feq;
+
+			feq = (1.0 - 1.5*v2) * (4.0/9.0) * density;
+			o0[j] = f0 - RELAX*(f0 - feq);
+
+			p=vx; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o1[j] = f1 - RELAX*(f1 - feq);
+
+			p=vy; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o2[j] = f2 - RELAX*(f2 - feq);
+
+			p=-vx; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o3[j] = f3 - RELAX*(f3 - feq);
+
+			p=-vy; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o4[j] = f4 - RELAX*(f4 - feq);
+
+			p=vx+vy; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o5[j] = f5 - RELAX*(f5 - feq);
+
+			p=-vx+vy; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o6[j] = f6 - RELAX*(f6 - feq);
+
+			p=-vx-vy; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o7[j] = f7 - RELAX*(f7 - feq);
+
+			p=vx-vy; feq = (1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o8[j] = f8 - RELAX*(f8 - feq);
+		}
+	}
 }
 
 /*******************  FUNCTION  *********************/
 /**
- * Propagation des densités vers les mailles voisines.
- * @param mesh_out Maillage de sortie.
- * @param mesh_in Maillage d'entrée (ne doivent pas être les mêmes).
+ * Propagation - SoA layout.
+ * Each direction is an independent plane. Streaming = memcpy with offset.
 **/
 void propagation(Mesh * __restrict__ mesh_out, const Mesh * __restrict__ mesh_in)
 {
-	const int width = mesh_out->width;
-	const int height = mesh_out->height;
-	double * __restrict__ const cells_out = mesh_out->cells;
-	const double * __restrict__ const cells_in = mesh_in->cells;
-	const int col_stride = height * DIRECTIONS;
-	int i, j, k, ii, jj;
+	const int W = mesh_out->width;
+	const int H = mesh_out->height;
+	const int inner_h = H - 2;
+	int i;
 
-	//Bulk cells: fully unrolled pull-based propagation, no boundary checks
-	for ( i = 1 ; i < width - 1 ; i++)
+	// Direction offsets: pull from (i-dx, j-dy) for direction (dx,dy)
+	// k=0: (0,0)   k=1:(+1,0)   k=2:(0,+1)   k=3:(-1,0)   k=4:(0,-1)
+	// k=5:(+1,+1)  k=6:(-1,+1)  k=7:(-1,-1)  k=8:(+1,-1)
+
+	for (i = 1; i < W - 1; i++)
 	{
-		double * __restrict__ out_col = cells_out + i * col_stride;
-		const double * __restrict__ in_col_m = cells_in + (i - 1) * col_stride;
-		const double * __restrict__ in_col_0 = cells_in + i * col_stride;
-		const double * __restrict__ in_col_p = cells_in + (i + 1) * col_stride;
+		const int dst = i*H + 1;
 
-		for ( j = 1 ; j < height - 1 ; j++)
-		{
-			const int b = j * DIRECTIONS;
-			out_col[b + 0] = in_col_0[ j      * DIRECTIONS + 0]; //k=0: (0,0)
-			out_col[b + 1] = in_col_m[ j      * DIRECTIONS + 1]; //k=1: (-1,0)
-			out_col[b + 2] = in_col_0[(j - 1) * DIRECTIONS + 2]; //k=2: (0,-1)
-			out_col[b + 3] = in_col_p[ j      * DIRECTIONS + 3]; //k=3: (+1,0)
-			out_col[b + 4] = in_col_0[(j + 1) * DIRECTIONS + 4]; //k=4: (0,+1)
-			out_col[b + 5] = in_col_m[(j - 1) * DIRECTIONS + 5]; //k=5: (-1,-1)
-			out_col[b + 6] = in_col_p[(j - 1) * DIRECTIONS + 6]; //k=6: (+1,-1)
-			out_col[b + 7] = in_col_p[(j + 1) * DIRECTIONS + 7]; //k=7: (+1,+1)
-			out_col[b + 8] = in_col_m[(j + 1) * DIRECTIONS + 8]; //k=8: (-1,+1)
-		}
-	}
-
-	//Border: top row (j=0) and bottom row (j=height-1)
-	for ( j = 0 ; j < height ; j += height - 1) {
-		for ( i = 0 ; i < width ; i++) {
-			for ( k = 0 ; k < DIRECTIONS ; k++) {
-				ii = i - (int)direction_matrix[k][0];
-				jj = j - (int)direction_matrix[k][1];
-				if (ii >= 0 && ii < width && jj >= 0 && jj < height)
-					Mesh_get_cell(mesh_out, i, j)[k] = Mesh_get_cell(mesh_in, ii, jj)[k];
-			}
-		}
-	}
-	//Border: left col (i=0) and right col (i=width-1), excluding corners
-	for ( i = 0 ; i < width ; i += width - 1) {
-		for ( j = 1 ; j < height - 1 ; j++) {
-			for ( k = 0 ; k < DIRECTIONS ; k++) {
-				ii = i - (int)direction_matrix[k][0];
-				jj = j - (int)direction_matrix[k][1];
-				if (ii >= 0 && ii < width && jj >= 0 && jj < height)
-					Mesh_get_cell(mesh_out, i, j)[k] = Mesh_get_cell(mesh_in, ii, jj)[k];
-			}
-		}
+		//k=0: same position
+		memcpy(&mesh_out->planes[0][dst], &mesh_in->planes[0][dst], inner_h*sizeof(double));
+		//k=1: pull from (i-1, j)
+		memcpy(&mesh_out->planes[1][dst], &mesh_in->planes[1][(i-1)*H+1], inner_h*sizeof(double));
+		//k=2: pull from (i, j-1)
+		memcpy(&mesh_out->planes[2][dst], &mesh_in->planes[2][i*H+0], inner_h*sizeof(double));
+		//k=3: pull from (i+1, j)
+		memcpy(&mesh_out->planes[3][dst], &mesh_in->planes[3][(i+1)*H+1], inner_h*sizeof(double));
+		//k=4: pull from (i, j+1)
+		memcpy(&mesh_out->planes[4][dst], &mesh_in->planes[4][i*H+2], inner_h*sizeof(double));
+		//k=5: pull from (i-1, j-1)
+		memcpy(&mesh_out->planes[5][dst], &mesh_in->planes[5][(i-1)*H+0], inner_h*sizeof(double));
+		//k=6: pull from (i+1, j-1)
+		memcpy(&mesh_out->planes[6][dst], &mesh_in->planes[6][(i+1)*H+0], inner_h*sizeof(double));
+		//k=7: pull from (i+1, j+1)
+		memcpy(&mesh_out->planes[7][dst], &mesh_in->planes[7][(i+1)*H+2], inner_h*sizeof(double));
+		//k=8: pull from (i-1, j+1)
+		memcpy(&mesh_out->planes[8][dst], &mesh_in->planes[8][(i-1)*H+2], inner_h*sizeof(double));
 	}
 }
 
 /*******************  FUNCTION  *********************/
 /**
- * Fused stream-then-collide kernel.
- * For each output cell (i,j):
- *   1. PULL 9 populations from neighbors in mesh_in (streaming)
- *   2. Compute density/velocity from pulled values
- *   3. Apply BGK collision
- *   4. Write to mesh_out(i,j)
- * Halves memory traffic vs separate collision + propagation.
+ * Fused stream-then-collide kernel - SoA layout.
+ * For each output cell: pull from 9 neighbor planes, collide, write.
  * Ghost zones of mesh_in MUST be valid before calling.
 **/
 void fused_collision_propagation(Mesh * __restrict__ mesh_out,
                                  const Mesh * __restrict__ mesh_in)
 {
-	const int width  = mesh_out->width;
-	const int height = mesh_out->height;
-	double * __restrict__ const cells_out = mesh_out->cells;
-	const double * __restrict__ const cells_in = mesh_in->cells;
-	const int col_stride = height * DIRECTIONS;
+	const int W = mesh_out->width;
+	const int H = mesh_out->height;
 	const double RELAX = RELAX_PARAMETER;
-	int i, j, k, ii, jj;
+	int i, j;
 
-	for (i = 1; i < width - 1; i++)
+	for (i = 1; i < W - 1; i++)
 	{
-		const double * __restrict__ in_m = cells_in + (i - 1) * col_stride;
-		const double * __restrict__ in_0 = cells_in +  i      * col_stride;
-		const double * __restrict__ in_p = cells_in + (i + 1) * col_stride;
-		double * __restrict__ out = cells_out + i * col_stride;
+		//source plane pointers for 3 columns
+		const double * __restrict__ s00=mesh_in->planes[0]+i*H;
+		const double * __restrict__ s1m=mesh_in->planes[1]+(i-1)*H;
+		const double * __restrict__ s2 =mesh_in->planes[2]+i*H;
+		const double * __restrict__ s3p=mesh_in->planes[3]+(i+1)*H;
+		const double * __restrict__ s4 =mesh_in->planes[4]+i*H;
+		const double * __restrict__ s5m=mesh_in->planes[5]+(i-1)*H;
+		const double * __restrict__ s6p=mesh_in->planes[6]+(i+1)*H;
+		const double * __restrict__ s7p=mesh_in->planes[7]+(i+1)*H;
+		const double * __restrict__ s8m=mesh_in->planes[8]+(i-1)*H;
 
-		for (j = 1; j < height - 1; j++)
+		double * __restrict__ o0=mesh_out->planes[0]+i*H;
+		double * __restrict__ o1=mesh_out->planes[1]+i*H;
+		double * __restrict__ o2=mesh_out->planes[2]+i*H;
+		double * __restrict__ o3=mesh_out->planes[3]+i*H;
+		double * __restrict__ o4=mesh_out->planes[4]+i*H;
+		double * __restrict__ o5=mesh_out->planes[5]+i*H;
+		double * __restrict__ o6=mesh_out->planes[6]+i*H;
+		double * __restrict__ o7=mesh_out->planes[7]+i*H;
+		double * __restrict__ o8=mesh_out->planes[8]+i*H;
+
+		for (j = 1; j < H - 1; j++)
 		{
-			const int b = j * DIRECTIONS;
+			//stream: pull from neighbors
+			double f0 = s00[j];
+			double f1 = s1m[j];       // from (i-1, j)
+			double f2 = s2[j-1];      // from (i, j-1)
+			double f3 = s3p[j];       // from (i+1, j)
+			double f4 = s4[j+1];      // from (i, j+1)
+			double f5 = s5m[j-1];     // from (i-1, j-1)
+			double f6 = s6p[j-1];     // from (i+1, j-1)
+			double f7 = s7p[j+1];     // from (i+1, j+1)
+			double f8 = s8m[j+1];     // from (i-1, j+1)
 
-			/* STREAM: pull from 9 neighbors */
-			const double f0 = in_0[ j      * DIRECTIONS + 0];
-			const double f1 = in_m[ j      * DIRECTIONS + 1];
-			const double f2 = in_0[(j - 1) * DIRECTIONS + 2];
-			const double f3 = in_p[ j      * DIRECTIONS + 3];
-			const double f4 = in_0[(j + 1) * DIRECTIONS + 4];
-			const double f5 = in_m[(j - 1) * DIRECTIONS + 5];
-			const double f6 = in_p[(j - 1) * DIRECTIONS + 6];
-			const double f7 = in_p[(j + 1) * DIRECTIONS + 7];
-			const double f8 = in_m[(j + 1) * DIRECTIONS + 8];
-
-			/* Macroscopic quantities */
-			const double density = f0+f1+f2+f3+f4+f5+f6+f7+f8;
-			const double inv_rho = 1.0 / density;
-			const double v0 = (f1 - f3 + f5 - f6 - f7 + f8) * inv_rho;
-			const double v1 = (f2 - f4 + f5 + f6 - f7 - f8) * inv_rho;
-			const double v2 = v0*v0 + v1*v1;
-
-			/* Equilibrium + BGK for all 9 directions */
+			//collide
+			double density = f0+f1+f2+f3+f4+f5+f6+f7+f8;
+			double inv_rho = 1.0 / density;
+			double vx = (f1-f3+f5-f6-f7+f8) * inv_rho;
+			double vy = (f2-f4+f5+f6-f7-f8) * inv_rho;
+			double v2 = vx*vx + vy*vy;
 			double p, feq;
 
-			feq = (1.0 - 1.5*v2) * (4.0/9.0) * density;
-			out[b+0] = f0 - RELAX*(f0 - feq);
+			feq=(1.0-1.5*v2)*(4.0/9.0)*density;
+			o0[j] = f0 - RELAX*(f0-feq);
 
-			p = v0;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/9.0) * density;
-			out[b+1] = f1 - RELAX*(f1 - feq);
+			p=vx; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o1[j] = f1 - RELAX*(f1-feq);
 
-			p = v1;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/9.0) * density;
-			out[b+2] = f2 - RELAX*(f2 - feq);
+			p=vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o2[j] = f2 - RELAX*(f2-feq);
 
-			p = -v0;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/9.0) * density;
-			out[b+3] = f3 - RELAX*(f3 - feq);
+			p=-vx; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o3[j] = f3 - RELAX*(f3-feq);
 
-			p = -v1;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/9.0) * density;
-			out[b+4] = f4 - RELAX*(f4 - feq);
+			p=-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+			o4[j] = f4 - RELAX*(f4-feq);
 
-			p = v0+v1;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/36.0) * density;
-			out[b+5] = f5 - RELAX*(f5 - feq);
+			p=vx+vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o5[j] = f5 - RELAX*(f5-feq);
 
-			p = -v0+v1;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/36.0) * density;
-			out[b+6] = f6 - RELAX*(f6 - feq);
+			p=-vx+vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o6[j] = f6 - RELAX*(f6-feq);
 
-			p = -v0-v1;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/36.0) * density;
-			out[b+7] = f7 - RELAX*(f7 - feq);
+			p=-vx-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o7[j] = f7 - RELAX*(f7-feq);
 
-			p = v0-v1;
-			feq = (1.0 + 3.0*p + 4.5*p*p - 1.5*v2) * (1.0/36.0) * density;
-			out[b+8] = f8 - RELAX*(f8 - feq);
-		}
-	}
-
-	/* Border cells: stream only (no collision) */
-	for (j = 0; j < height; j += height - 1) {
-		for (i = 0; i < width; i++) {
-			for (k = 0; k < DIRECTIONS; k++) {
-				ii = i - (int)direction_matrix[k][0];
-				jj = j - (int)direction_matrix[k][1];
-				if (ii >= 0 && ii < width && jj >= 0 && jj < height)
-					Mesh_get_cell(mesh_out, i, j)[k] = Mesh_get_cell(mesh_in, ii, jj)[k];
-			}
-		}
-	}
-	for (i = 0; i < width; i += width - 1) {
-		for (j = 1; j < height - 1; j++) {
-			for (k = 0; k < DIRECTIONS; k++) {
-				ii = i - (int)direction_matrix[k][0];
-				jj = j - (int)direction_matrix[k][1];
-				if (ii >= 0 && ii < width && jj >= 0 && jj < height)
-					Mesh_get_cell(mesh_out, i, j)[k] = Mesh_get_cell(mesh_in, ii, jj)[k];
-			}
+			p=vx-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+			o8[j] = f8 - RELAX*(f8-feq);
 		}
 	}
 }
