@@ -184,6 +184,7 @@ void collision(Mesh * __restrict__ mesh_out, const Mesh * __restrict__ mesh_in)
 		double * __restrict__ o7=mesh_out->planes[7]+base;
 		double * __restrict__ o8=mesh_out->planes[8]+base;
 
+		#pragma GCC ivdep
 		for (j = 1; j < H - 1; j++)
 		{
 			double f0=p0[j],f1=p1[j],f2=p2[j],f3=p3[j],f4=p4[j];
@@ -269,88 +270,105 @@ void propagation(Mesh * __restrict__ mesh_out, const Mesh * __restrict__ mesh_in
 
 /*******************  FUNCTION  *********************/
 /**
- * Fused stream-then-collide kernel - SoA layout.
- * For each output cell: pull from 9 neighbor planes, collide, write.
- * Ghost zones of mesh_in MUST be valid before calling.
+ * Fused stream-then-collide kernel - SoA layout with cache tiling.
+ *
+ * All source pointers are pre-shifted so j-loop accesses are uniform [j],
+ * enabling GCC auto-vectorization. The i-loop is tiled in blocks of TILE_W
+ * columns so that the working set fits in L2 cache.
+ *
+ * Working set per tile: 2 meshes × 9 planes × TILE_W cols × H × 8 bytes
+ * With TILE_W=8, H=162: 2×9×8×162×8 = 186 KB < L2 (256 KB).
 **/
+#define TILE_W 8
+
 void fused_collision_propagation(Mesh * __restrict__ mesh_out,
                                  const Mesh * __restrict__ mesh_in)
 {
 	const int W = mesh_out->width;
 	const int H = mesh_out->height;
 	const double RELAX = RELAX_PARAMETER;
-	int i, j;
+	const int jstart = 1;
+	const int jend = H - 1;
+	int i0, i, j;
 
-	for (i = 1; i < W - 1; i++)
+	//tiled i-loop
+	for (i0 = 1; i0 < W - 1; i0 += TILE_W)
 	{
-		//source plane pointers for 3 columns
-		const double * __restrict__ s00=mesh_in->planes[0]+i*H;
-		const double * __restrict__ s1m=mesh_in->planes[1]+(i-1)*H;
-		const double * __restrict__ s2 =mesh_in->planes[2]+i*H;
-		const double * __restrict__ s3p=mesh_in->planes[3]+(i+1)*H;
-		const double * __restrict__ s4 =mesh_in->planes[4]+i*H;
-		const double * __restrict__ s5m=mesh_in->planes[5]+(i-1)*H;
-		const double * __restrict__ s6p=mesh_in->planes[6]+(i+1)*H;
-		const double * __restrict__ s7p=mesh_in->planes[7]+(i+1)*H;
-		const double * __restrict__ s8m=mesh_in->planes[8]+(i-1)*H;
+		const int iend = (i0 + TILE_W < W - 1) ? i0 + TILE_W : W - 1;
 
-		double * __restrict__ o0=mesh_out->planes[0]+i*H;
-		double * __restrict__ o1=mesh_out->planes[1]+i*H;
-		double * __restrict__ o2=mesh_out->planes[2]+i*H;
-		double * __restrict__ o3=mesh_out->planes[3]+i*H;
-		double * __restrict__ o4=mesh_out->planes[4]+i*H;
-		double * __restrict__ o5=mesh_out->planes[5]+i*H;
-		double * __restrict__ o6=mesh_out->planes[6]+i*H;
-		double * __restrict__ o7=mesh_out->planes[7]+i*H;
-		double * __restrict__ o8=mesh_out->planes[8]+i*H;
-
-		for (j = 1; j < H - 1; j++)
+		for (i = i0; i < iend; i++)
 		{
-			//stream: pull from neighbors
-			double f0 = s00[j];
-			double f1 = s1m[j];       // from (i-1, j)
-			double f2 = s2[j-1];      // from (i, j-1)
-			double f3 = s3p[j];       // from (i+1, j)
-			double f4 = s4[j+1];      // from (i, j+1)
-			double f5 = s5m[j-1];     // from (i-1, j-1)
-			double f6 = s6p[j-1];     // from (i+1, j-1)
-			double f7 = s7p[j+1];     // from (i+1, j+1)
-			double f8 = s8m[j+1];     // from (i-1, j+1)
+			//pre-shifted source pointers: all accesses become ptr[j] (stride-1)
+			//k=0: from (i, j)     -> planes[0] + i*H,     offset 0
+			//k=1: from (i-1, j)   -> planes[1] + (i-1)*H, offset 0
+			//k=2: from (i, j-1)   -> planes[2] + i*H - 1, offset -1
+			//k=3: from (i+1, j)   -> planes[3] + (i+1)*H, offset 0
+			//k=4: from (i, j+1)   -> planes[4] + i*H + 1, offset +1
+			//k=5: from (i-1, j-1) -> planes[5] + (i-1)*H - 1
+			//k=6: from (i+1, j-1) -> planes[6] + (i+1)*H - 1
+			//k=7: from (i+1, j+1) -> planes[7] + (i+1)*H + 1
+			//k=8: from (i-1, j+1) -> planes[8] + (i-1)*H + 1
+			const double * __restrict__ s0 = mesh_in->planes[0] + i*H;
+			const double * __restrict__ s1 = mesh_in->planes[1] + (i-1)*H;
+			const double * __restrict__ s2 = mesh_in->planes[2] + i*H - 1;
+			const double * __restrict__ s3 = mesh_in->planes[3] + (i+1)*H;
+			const double * __restrict__ s4 = mesh_in->planes[4] + i*H + 1;
+			const double * __restrict__ s5 = mesh_in->planes[5] + (i-1)*H - 1;
+			const double * __restrict__ s6 = mesh_in->planes[6] + (i+1)*H - 1;
+			const double * __restrict__ s7 = mesh_in->planes[7] + (i+1)*H + 1;
+			const double * __restrict__ s8 = mesh_in->planes[8] + (i-1)*H + 1;
 
-			//collide
-			double density = f0+f1+f2+f3+f4+f5+f6+f7+f8;
-			double inv_rho = 1.0 / density;
-			double vx = (f1-f3+f5-f6-f7+f8) * inv_rho;
-			double vy = (f2-f4+f5+f6-f7-f8) * inv_rho;
-			double v2 = vx*vx + vy*vy;
-			double p, feq;
+			double * __restrict__ o0 = mesh_out->planes[0] + i*H;
+			double * __restrict__ o1 = mesh_out->planes[1] + i*H;
+			double * __restrict__ o2 = mesh_out->planes[2] + i*H;
+			double * __restrict__ o3 = mesh_out->planes[3] + i*H;
+			double * __restrict__ o4 = mesh_out->planes[4] + i*H;
+			double * __restrict__ o5 = mesh_out->planes[5] + i*H;
+			double * __restrict__ o6 = mesh_out->planes[6] + i*H;
+			double * __restrict__ o7 = mesh_out->planes[7] + i*H;
+			double * __restrict__ o8 = mesh_out->planes[8] + i*H;
 
-			feq=(1.0-1.5*v2)*(4.0/9.0)*density;
-			o0[j] = f0 - RELAX*(f0-feq);
+			#pragma GCC ivdep
+			for (j = jstart; j < jend; j++)
+			{
+				//all loads are now uniform ptr[j] (stride-1 vectorizable)
+				double f0=s0[j], f1=s1[j], f2=s2[j], f3=s3[j], f4=s4[j];
+				double f5=s5[j], f6=s6[j], f7=s7[j], f8=s8[j];
 
-			p=vx; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
-			o1[j] = f1 - RELAX*(f1-feq);
+				double density = f0+f1+f2+f3+f4+f5+f6+f7+f8;
+				double inv_rho = 1.0 / density;
+				double vx = (f1-f3+f5-f6-f7+f8) * inv_rho;
+				double vy = (f2-f4+f5+f6-f7-f8) * inv_rho;
+				double v2 = vx*vx + vy*vy;
+				double p, feq;
 
-			p=vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
-			o2[j] = f2 - RELAX*(f2-feq);
+				feq=(1.0-1.5*v2)*(4.0/9.0)*density;
+				o0[j] = f0 - RELAX*(f0-feq);
 
-			p=-vx; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
-			o3[j] = f3 - RELAX*(f3-feq);
+				p=vx; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+				o1[j] = f1 - RELAX*(f1-feq);
 
-			p=-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
-			o4[j] = f4 - RELAX*(f4-feq);
+				p=vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+				o2[j] = f2 - RELAX*(f2-feq);
 
-			p=vx+vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
-			o5[j] = f5 - RELAX*(f5-feq);
+				p=-vx; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+				o3[j] = f3 - RELAX*(f3-feq);
 
-			p=-vx+vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
-			o6[j] = f6 - RELAX*(f6-feq);
+				p=-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/9.0)*density;
+				o4[j] = f4 - RELAX*(f4-feq);
 
-			p=-vx-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
-			o7[j] = f7 - RELAX*(f7-feq);
+				p=vx+vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+				o5[j] = f5 - RELAX*(f5-feq);
 
-			p=vx-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
-			o8[j] = f8 - RELAX*(f8-feq);
+				p=-vx+vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+				o6[j] = f6 - RELAX*(f6-feq);
+
+				p=-vx-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+				o7[j] = f7 - RELAX*(f7-feq);
+
+				p=vx-vy; feq=(1.0+3.0*p+4.5*p*p-1.5*v2)*(1.0/36.0)*density;
+				o8[j] = f8 - RELAX*(f8-feq);
+			}
 		}
 	}
 }
