@@ -74,20 +74,18 @@ void setup_init_state_global_poiseuille_profile(Mesh * mesh, lbm_mesh_type_t * m
 	MPI_Comm_rank(MPI_COMM_WORLD,&rank);
 
 	//apply poiseuil for all nodes except on top/bottom border
+	//precompute poiseuille profile per y (depends only on j, not i or k)
 	for ( i = 0 ; i < mesh->width ; i++)
 	{
 		for ( j = 0 ; j < mesh->height ; j++)
 		{
+			v[0] = helper_compute_poiseuille(j + mesh_comm->y,MESH_HEIGHT);
+			//mark as standard fluid
+			*( lbm_cell_type_t_get_cell( mesh_type , i, j) ) = CELL_FUILD;
 			for ( k = 0 ; k < DIRECTIONS ; k++)
 			{
 				//compute equilibr.
-				v[0] = helper_compute_poiseuille(j + mesh_comm->y,MESH_HEIGHT);
 				Mesh_get_cell(mesh, i, j)[k] = compute_equilibrium_profile(v,density,k);
-				//mark as standard fluid
-				*( lbm_cell_type_t_get_cell( mesh_type , i, j) ) = CELL_FUILD;
-				//this is a try to init the fluide with null speed except on left interface.
-				//if (i > 1)
-				//	Mesh_get_cell(mesh, i, j)[k] = equil_weight[k];
 			}
 		}
 	}
@@ -110,14 +108,14 @@ void setup_init_state_border(Mesh * mesh, lbm_mesh_type_t * mesh_type, const lbm
 	if( mesh_comm->left_id == -1 )
 	{
 		for ( j = 1 ; j < mesh->height - 1 ; j++)
-			*( lbm_cell_type_t_get_cell( mesh_type , 0, j) ) = CELL_LEFT_IN;
+			*( lbm_cell_type_t_get_cell( mesh_type , 1, j) ) = CELL_LEFT_IN;
 	}
 
 	if( mesh_comm->right_id == -1 )
 	{
 		//setup right border type
 		for ( j = 1 ; j < mesh->height - 1 ; j++)
-			*( lbm_cell_type_t_get_cell( mesh_type , mesh->width - 1, j) ) = CELL_RIGHT_OUT;
+			*( lbm_cell_type_t_get_cell( mesh_type , mesh->width - 2, j) ) = CELL_RIGHT_OUT;
 	}
 
 	//top

@@ -166,31 +166,24 @@ int main(int argc, char * argv[])
 	//barrier to wait all before start
 	MPI_Barrier(MPI_COMM_WORLD);
 
-	//time steps
+	//time steps -- fused stream-then-collide ordering
 	for ( i = 1 ; i < ITERATIONS ; i++ )
 	{
 		//print progress
-		if( rank == RANK_MASTER )
+		if( rank == RANK_MASTER && i % 100 == 0)
 			printf("Progress [%5d / %5d]\n",i,ITERATIONS);
 
-		//compute special actions (border, obstacle...)
+		//Step 1: boundary conditions on mesh (pre-streaming state)
 		special_cells( &mesh, &mesh_type, &mesh_comm);
 
-		//need to wait all before doing next step
-		MPI_Barrier(MPI_COMM_WORLD);
+		//Step 2: ghost exchange on mesh BEFORE fused kernel
+		lbm_comm_ghost_exchange( &mesh_comm, &mesh );
 
-		//compute collision term
-		collision( &temp, &mesh);
+		//Step 3: fused stream + collide (one pass, halves memory traffic)
+		fused_collision_propagation( &temp, &mesh );
 
-		//need to wait all before doing next step
-		MPI_Barrier(MPI_COMM_WORLD);
-
-		//propagate values from node to neighboors
-		lbm_comm_ghost_exchange( &mesh_comm, &temp );
-		propagation( &mesh, &temp);
-
-		//need to wait all before doing next step
-		MPI_Barrier(MPI_COMM_WORLD);
+		//Step 4: pointer swap (O(1))
+		{ double *t = mesh.cells; mesh.cells = temp.cells; temp.cells = t; }
 
 		//save step
 		if ( i % WRITE_STEP_INTERVAL == 0 && lbm_gbl_config.output_filename != NULL )

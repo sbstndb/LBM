@@ -15,16 +15,12 @@ void Mesh_init( Mesh * mesh, int width,  int height )
 	mesh->width = width;
 	mesh->height = height;
 
-	//alloc cells memory
-	//mesh->cells = malloc( width * height  * DIRECTIONS * sizeof( double ) );
-	mesh->cells = NULL;
-
-	//errors
-	/*if( mesh->cells == NULL )
+	//alloc cells memory with 64-byte cache-line alignment
+	if( posix_memalign( (void**)&mesh->cells, 64, width * height * DIRECTIONS * sizeof( double ) ) != 0 )
 	{
-		perror( "malloc" );
+		perror( "posix_memalign" );
 		abort();
-	}*/
+	}
 }
 
 /*******************  FUNCTION  *********************/

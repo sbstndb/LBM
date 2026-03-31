@@ -5,7 +5,7 @@ RM=rm -f
 MAKEDEPEND=makedepend
 
 #flags
-CFLAGS=-Wall -g
+CFLAGS=-Wall -O3 -march=native -DNDEBUG -funroll-loops -ffast-math
 LDFLAGS=-lm
 
 #Files

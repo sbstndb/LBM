@@ -6,9 +6,9 @@
 #include "lbm_comm.h"
 
 /********************** CONSTS **********************/
-const int opposite_of[DIRECTIONS];
-const double equil_weight[DIRECTIONS];
-const Vector direction_matrix[DIRECTIONS];
+extern const int opposite_of[DIRECTIONS];
+extern const double equil_weight[DIRECTIONS];
+extern const Vector direction_matrix[DIRECTIONS];
 
 /*******************  FUNCTION  *********************/
 //helper
@@ -20,7 +20,7 @@ double helper_compute_poiseuille(int i,int size);
 /*******************  FUNCTION  *********************/
 //collistion
 double compute_equilibrium_profile(Vector velocity,double density,int direction);
-void compute_cell_collision(lbm_mesh_cell_t cell_out,const lbm_mesh_cell_t cell_in);
+void compute_cell_collision(lbm_mesh_cell_t __restrict__ cell_out,const lbm_mesh_cell_t __restrict__ cell_in);
 
 /*******************  FUNCTION  *********************/
 //limit conditions
@@ -33,5 +33,6 @@ void compute_outflow_zou_he_const_density(lbm_mesh_cell_t mesh);
 void special_cells(Mesh * mesh, lbm_mesh_type_t * mesh_type, const lbm_comm_t * mesh_comm);
 void collision(Mesh * mesh_out,const Mesh * mesh_in);
 void propagation(Mesh * mesh_out,const Mesh * mesh_in);
+void fused_collision_propagation(Mesh * __restrict__ mesh_out, const Mesh * __restrict__ mesh_in);
 
 #endif

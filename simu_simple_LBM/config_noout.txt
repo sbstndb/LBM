@@ -1,0 +1,9 @@
+iterations           = 1000
+width                = 800
+height               = 160
+#obstacle_r           =
+#obstacle_x           =
+#obstacle_y           =
+reynolds             = 100
+inflow_max_velocity  = 0.100000
+write_interval       = 50

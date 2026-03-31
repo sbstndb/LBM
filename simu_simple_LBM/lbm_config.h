@@ -3,7 +3,6 @@
 
 /********************  DEFINITIONS  *********************/
 
-#define concat(a,b,c,d,e) a##b##c##d##e
 //number of space dimentions to consider
 #define DIMENSIONS 2
 #define DIRECTIONS 9
@@ -23,13 +22,12 @@
 #define REYNOLDS (lbm_gbl_config.reynolds)
 #define KINETIC_VISCOSITY (lbm_gbl_config.kinetic_viscosity)
 #define RELAX_PARAMETER (lbm_gbl_config.relax_parameter)
-#define __FLUSH_INOUT__ concat(s,l,e,e,p)(1)
 //result filename
 #define RESULT_FILENAME (lbm_gbl_config.output_filename)
 #define RESULT_MAGICK 0x12345
 #define WRITE_BUFFER_ENTRIES 4096
 #define WRITE_STEP_INTERVAL (lbm_gbl_config.write_interval)
-#define FLUSH_INOUT() __FLUSH_INOUT__
+#define FLUSH_INOUT() do {} while(0)
 
 /********************  STRUCT  *********************/
 /**

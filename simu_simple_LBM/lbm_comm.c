@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include "lbm_comm.h"
 
@@ -155,22 +156,23 @@ void lbm_comm_sync_ghosts_horizontal( lbm_comm_t * mesh, Mesh *mesh_to_process, 
 {
 	//vars
 	MPI_Status status;
+	int count;
 
 	//if target is -1, no comm
 	if (target_rank == -1)
 		return;
 
-	int y;
+	//send/recv entire column at once (all inner cells along y)
+	//cells in a column are contiguous in memory: (height-2) cells * DIRECTIONS doubles
+	count = (mesh->height - 2) * DIRECTIONS;
 
 	switch (comm_type)
 	{
 		case COMM_SEND:
-			for( y = 0 ; y < mesh->height-2 ; y++ )
-				MPI_Send( &Mesh_get_col( mesh_to_process, x )[y], DIRECTIONS, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD);
+			MPI_Send( Mesh_get_cell(mesh_to_process, x, 1), count, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD);
 			break;
 		case COMM_RECV:
-			for( y = 0 ; y < mesh->height-2 ; y++ )
-				MPI_Recv(  &Mesh_get_col( mesh_to_process, x )[y], DIRECTIONS, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD,&status);
+			MPI_Recv( Mesh_get_cell(mesh_to_process, x, 1), count, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD, &status);
 			break;
 		default:
 			fatal("Unknown type of communication.");
@@ -216,23 +218,28 @@ void lbm_comm_sync_ghosts_vertical( lbm_comm_t * mesh, Mesh *mesh_to_process, lb
 {
 	//vars
 	MPI_Status status;
-	int x, k;
+	int x;
+	int inner_width = mesh_to_process->width - 3;
 
 	//if target is -1, no comm
 	if (target_rank == -1)
 		return;
 
+	//Vertical rows are NOT contiguous in memory (cells are stored column-major),
+	//so we must use the comm buffer to batch into a single MPI message.
 	switch (comm_type)
 	{
 		case COMM_SEND:
-			for ( x = 1 ; x < mesh_to_process->width - 2 ; x++)
-				for ( k = 0 ; k < DIRECTIONS ; k++)
-					MPI_Send( &Mesh_get_cell(mesh_to_process, x, y)[k], 1, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD);
+			//pack row into buffer
+			for ( x = 0 ; x < inner_width ; x++)
+				memcpy(&mesh->buffer[x * DIRECTIONS], Mesh_get_cell(mesh_to_process, x + 1, y), DIRECTIONS * sizeof(double));
+			MPI_Send(mesh->buffer, inner_width * DIRECTIONS, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD);
 			break;
 		case COMM_RECV:
-			for ( x = 1 ; x < mesh_to_process->width - 2 ; x++)
-				for ( k = 0 ; k < DIRECTIONS ; k++)
-					MPI_Recv( &Mesh_get_cell(mesh_to_process, x, y)[k], DIRECTIONS, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD,&status);
+			MPI_Recv(mesh->buffer, inner_width * DIRECTIONS, MPI_DOUBLE, target_rank, 0, MPI_COMM_WORLD, &status);
+			//unpack buffer into row
+			for ( x = 0 ; x < inner_width ; x++)
+				memcpy(Mesh_get_cell(mesh_to_process, x + 1, y), &mesh->buffer[x * DIRECTIONS], DIRECTIONS * sizeof(double));
 			break;
 		default:
 			fatal("Unknown type of communication.");
@@ -240,83 +247,90 @@ void lbm_comm_sync_ghosts_vertical( lbm_comm_t * mesh, Mesh *mesh_to_process, lb
 }
 
 /*******************  FUNCTION  *********************/
+/**
+ * Helper: MPI_Sendrecv for ghost exchange with null-rank handling.
+ * Uses MPI_PROC_NULL for ranks == -1 to avoid if-checks.
+**/
+static inline int safe_rank(int r) { return (r == -1) ? MPI_PROC_NULL : r; }
+
 void lbm_comm_ghost_exchange(lbm_comm_t * mesh, Mesh *mesh_to_process )
 {
-	//vars
-	int rank;
+	MPI_Status status;
+	int h_count = (mesh->height - 2) * DIRECTIONS;
+	int v_inner = mesh_to_process->width - 3;
+	int v_count = v_inner * DIRECTIONS;
+	int x;
 
-	//get rank
-	MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+	//--- Horizontal exchanges (columns are contiguous, use MPI_Sendrecv) ---
 
-	//Left to right phase : on reçoit à droite et on envoie depuis la gauche
-	lbm_comm_sync_ghosts_horizontal(mesh,mesh_to_process,COMM_SEND,mesh->right_id,mesh->width - 2);
-	lbm_comm_sync_ghosts_horizontal(mesh,mesh_to_process,COMM_RECV,mesh->left_id,0);
+	//Left-right: send right border col, recv into left ghost col
+	MPI_Sendrecv(
+		Mesh_get_cell(mesh_to_process, mesh->width - 2, 1), h_count, MPI_DOUBLE, safe_rank(mesh->right_id), 0,
+		Mesh_get_cell(mesh_to_process, 0, 1),                h_count, MPI_DOUBLE, safe_rank(mesh->left_id),  0,
+		MPI_COMM_WORLD, &status);
 
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
-	
-	// Right to left phase : on reçoit à gauche et on envoie depuis la droite
-	lbm_comm_sync_ghosts_horizontal(mesh,mesh_to_process,COMM_SEND,mesh->left_id,1);
-	lbm_comm_sync_ghosts_horizontal(mesh,mesh_to_process,COMM_RECV,mesh->right_id,mesh->width - 1);
+	//Right-left: send left border col, recv into right ghost col
+	MPI_Sendrecv(
+		Mesh_get_cell(mesh_to_process, 1, 1),                h_count, MPI_DOUBLE, safe_rank(mesh->left_id),  1,
+		Mesh_get_cell(mesh_to_process, mesh->width - 1, 1),  h_count, MPI_DOUBLE, safe_rank(mesh->right_id), 1,
+		MPI_COMM_WORLD, &status);
 
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
-	
-	//top to bottom : on reçoit en bas et on envoie depuis le hauteur
-	lbm_comm_sync_ghosts_vertical(mesh,mesh_to_process,COMM_SEND,mesh->bottom_id,mesh->height - 2);
-	lbm_comm_sync_ghosts_vertical(mesh,mesh_to_process,COMM_RECV,mesh->top_id,0);
+	//--- Vertical exchanges (non-contiguous, use buffer + MPI_Sendrecv) ---
 
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
+	if (mesh->bottom_id != -1 || mesh->top_id != -1) {
+		//Allocate a second buffer for sendrecv (reuse comm buffer as recv, use stack for send)
+		double send_buf[v_count];
 
-	// Right to left phase : on reçoit en haut et on envoie depuis le bas
-	lbm_comm_sync_ghosts_vertical(mesh,mesh_to_process,COMM_SEND,mesh->top_id,1);
-	lbm_comm_sync_ghosts_vertical(mesh,mesh_to_process,COMM_RECV,mesh->bottom_id,mesh->height - 1);
+		//Top-to-bottom: send bottom border row, recv into top ghost row
+		//pack send buffer
+		for (x = 0; x < v_inner; x++)
+			memcpy(&send_buf[x * DIRECTIONS], Mesh_get_cell(mesh_to_process, x + 1, mesh->height - 2), DIRECTIONS * sizeof(double));
+		MPI_Sendrecv(
+			send_buf,      v_count, MPI_DOUBLE, safe_rank(mesh->bottom_id), 2,
+			mesh->buffer,  v_count, MPI_DOUBLE, safe_rank(mesh->top_id),    2,
+			MPI_COMM_WORLD, &status);
+		//unpack recv buffer
+		if (mesh->top_id != -1)
+			for (x = 0; x < v_inner; x++)
+				memcpy(Mesh_get_cell(mesh_to_process, x + 1, 0), &mesh->buffer[x * DIRECTIONS], DIRECTIONS * sizeof(double));
 
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
+		//Bottom-to-top: send top border row, recv into bottom ghost row
+		for (x = 0; x < v_inner; x++)
+			memcpy(&send_buf[x * DIRECTIONS], Mesh_get_cell(mesh_to_process, x + 1, 1), DIRECTIONS * sizeof(double));
+		MPI_Sendrecv(
+			send_buf,      v_count, MPI_DOUBLE, safe_rank(mesh->top_id),    3,
+			mesh->buffer,  v_count, MPI_DOUBLE, safe_rank(mesh->bottom_id), 3,
+			MPI_COMM_WORLD, &status);
+		if (mesh->bottom_id != -1)
+			for (x = 0; x < v_inner; x++)
+				memcpy(Mesh_get_cell(mesh_to_process, x + 1, mesh->height - 1), &mesh->buffer[x * DIRECTIONS], DIRECTIONS * sizeof(double));
+	}
 
-	//top left
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_SEND,mesh->corner_id[CORNER_TOP_LEFT],1,1);
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_RECV,mesh->corner_id[CORNER_BOTTOM_RIGHT],mesh->width - 1,mesh->height - 1);
+	//--- Diagonal exchanges (single cell each, use MPI_Sendrecv) ---
 
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
+	//top-left corner
+	MPI_Sendrecv(
+		Mesh_get_cell(mesh_to_process, 1, 1),                              DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_TOP_LEFT]),     4,
+		Mesh_get_cell(mesh_to_process, mesh->width - 1, mesh->height - 1), DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_BOTTOM_RIGHT]), 4,
+		MPI_COMM_WORLD, &status);
 
-	//bottom left
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_SEND,mesh->corner_id[CORNER_BOTTOM_LEFT],1,mesh->height - 2);
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_RECV,mesh->corner_id[CORNER_TOP_RIGHT],mesh->width - 1,0);
+	//bottom-left corner
+	MPI_Sendrecv(
+		Mesh_get_cell(mesh_to_process, 1, mesh->height - 2),               DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_BOTTOM_LEFT]),  5,
+		Mesh_get_cell(mesh_to_process, mesh->width - 1, 0),                DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_TOP_RIGHT]),    5,
+		MPI_COMM_WORLD, &status);
 
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
+	//top-right corner
+	MPI_Sendrecv(
+		Mesh_get_cell(mesh_to_process, mesh->width - 2, 1),                DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_TOP_RIGHT]),    6,
+		Mesh_get_cell(mesh_to_process, 0, mesh->height - 1),               DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_BOTTOM_LEFT]),  6,
+		MPI_COMM_WORLD, &status);
 
-	//top right
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_SEND,mesh->corner_id[CORNER_TOP_RIGHT],mesh->width - 2,1);
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_RECV,mesh->corner_id[CORNER_BOTTOM_LEFT],0,mesh->height - 1);
-
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
-
-	//bottom left
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_SEND,mesh->corner_id[CORNER_BOTTOM_LEFT],1,mesh->height - 2);
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_RECV,mesh->corner_id[CORNER_TOP_RIGHT],mesh->width - 1,0);
-
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
-
-	//bottom right
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_SEND,mesh->corner_id[CORNER_BOTTOM_RIGHT],mesh->width - 2,mesh->height - 2);
-	lbm_comm_sync_ghosts_diagonal(mesh,mesh_to_process,COMM_RECV,mesh->corner_id[CORNER_TOP_LEFT],0,0);
-
-	//prevend comm mixing to avoid bugs
-	MPI_Barrier(MPI_COMM_WORLD);
-
-	// Right to left phase : on reçoit à gauche et on envoie depuis la droite
-	lbm_comm_sync_ghosts_horizontal(mesh,mesh_to_process,COMM_SEND,mesh->left_id,1);
-	lbm_comm_sync_ghosts_horizontal(mesh,mesh_to_process,COMM_RECV,mesh->right_id,mesh->width - 1);
-	
-	//wait for IO to finish, VERY important, do not remove.
-	FLUSH_INOUT();
+	//bottom-right corner
+	MPI_Sendrecv(
+		Mesh_get_cell(mesh_to_process, mesh->width - 2, mesh->height - 2), DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_BOTTOM_RIGHT]), 7,
+		Mesh_get_cell(mesh_to_process, 0, 0),                              DIRECTIONS, MPI_DOUBLE, safe_rank(mesh->corner_id[CORNER_TOP_LEFT]),     7,
+		MPI_COMM_WORLD, &status);
 }
 
 /*******************  FUNCTION  *********************/
